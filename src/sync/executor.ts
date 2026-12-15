@@ -1,10 +1,16 @@
-import { decodeText, encodeText } from "../lib/hash";
-import { isMarkdownPath } from "../lib/path";
+import { decodeText, encodeText, hashBuffer } from "../lib/hash";
+import { isMarkdownPath, normalizeVaultPath } from "../lib/path";
 import { createConflictArchivePath, mergeMarkdown } from "./conflict";
 import { checkDeleteProtection, checkDownloadProtection } from "./deleteProtection";
 import { operationProgressLabel } from "./progress";
-import type { AliyunSyncSettings, LocalAdapter, RemoteAdapter, SyncOperation, SyncPlan, SyncProgress } from "../types";
+import type { AliyunSyncSettings, LocalAdapter, RemoteAdapter, RemoteChange, SyncOperation, SyncPlan, SyncProgress } from "../types";
 import { SyncJournal } from "./journal";
+import {
+  createLocalChangedFailure,
+  createRemoteVerificationFailure,
+  SyncVerificationError,
+  type VerificationFailure
+} from "./verification";
 
 export interface SyncExecutionResult {
   applied: number;
@@ -12,6 +18,8 @@ export interface SyncExecutionResult {
   failed: number;
   conflicts: number;
   messages: string[];
+  verificationFailures: VerificationFailure[];
+  remoteChanges: RemoteChange[];
 }
 
 export class SyncExecutor {
@@ -20,11 +28,13 @@ export class SyncExecutor {
     private readonly remote: RemoteAdapter,
     private readonly journal: SyncJournal,
     private readonly getSettings: () => AliyunSyncSettings,
-    private readonly reportProgress: (progress: SyncProgress) => void = () => undefined
+    private readonly reportProgress: (progress: SyncProgress) => void = () => undefined,
+    private readonly log: (message: string) => void = () => undefined
   ) {}
 
   async execute(plan: SyncPlan): Promise<SyncExecutionResult> {
     const settings = this.getSettings();
+    this.log(`execute start operations=${plan.operations.length}`);
     const historyCount = Object.keys(this.journal.records).length;
     const totalFiles = Math.max(historyCount, plan.operations.length);
     const deleteCheck = checkDeleteProtection(plan.operations, totalFiles, settings);
@@ -41,7 +51,9 @@ export class SyncExecutor {
       skipped: 0,
       failed: 0,
       conflicts: 0,
-      messages: []
+      messages: [],
+      verificationFailures: [],
+      remoteChanges: []
     };
 
     const orderedOperations = ordered(plan.operations);
@@ -64,7 +76,11 @@ export class SyncExecutor {
     offset: number
   ): Promise<void> {
     for (const [index, operation] of operations.entries()) {
-      await this.executeOne(operation, result, offset + index + 1, total);
+      try {
+        await this.executeOne(operation, result, offset + index + 1, total);
+      } catch (error) {
+        this.markOperationFailed(operation, error, result);
+      }
     }
   }
 
@@ -129,13 +145,76 @@ export class SyncExecutor {
       result.skipped++;
       return;
     }
+    this.log(`op start kind=${operation.kind} path=${JSON.stringify(operation.path)}`);
     await this.applyOperationWithRetry(operation, result);
     result.applied++;
+    this.log(`op ok kind=${operation.kind} path=${JSON.stringify(operation.path)}`);
   }
 
   private markOperationFailed(operation: SyncOperation, error: unknown, result: SyncExecutionResult): void {
     result.failed++;
+    this.log(
+      `op failed kind=${operation.kind} path=${JSON.stringify(operation.path)} error=${messageOf(error)}`
+    );
+    if (error instanceof SyncVerificationError) {
+      result.verificationFailures.push(error.failure);
+      const quarantine = error.failure.quarantinePath
+        ? `，异常文件已隔离到 ${error.failure.quarantinePath}`
+        : "";
+      result.messages.push(
+        `${operationProgressLabel(operation)}校验失败，已跳过: ${operation.path}, ${error.failure.message}${quarantine}`
+      );
+      return;
+    }
     result.messages.push(`${operationProgressLabel(operation)}失败，已跳过: ${operation.path}, ${messageOf(error)}`);
+  }
+
+  private async verifyRemoteData(operation: SyncOperation, data: ArrayBuffer): Promise<void> {
+    const failure = createRemoteVerificationFailure(operation.path, data, operation.remote);
+    if (!failure) {
+      return;
+    }
+    failure.quarantinePath = await this.quarantine(operation.path, data);
+    throw new SyncVerificationError(failure);
+  }
+
+  private verifyLocalData(operation: SyncOperation, data: ArrayBuffer): void {
+    const failure = createLocalChangedFailure(operation.path, data, operation.local);
+    if (failure) {
+      throw new SyncVerificationError(failure);
+    }
+  }
+
+  private async assertLocalUnchanged(operation: SyncOperation): Promise<void> {
+    const expected = operation.local;
+    if (!expected || expected.type !== "file" || !expected.hash) {
+      return;
+    }
+    let current: ArrayBuffer;
+    try {
+      current = await this.local.read(operation.path);
+    } catch {
+      throw new SyncVerificationError({
+        path: operation.path,
+        kind: "local-changed",
+        expectedHash: expected.hash,
+        expectedSize: expected.size,
+        message: "本地文件在同步期间被删除，已跳过覆盖"
+      });
+    }
+    this.verifyLocalData(operation, current);
+  }
+
+  private async quarantine(path: string, data: ArrayBuffer): Promise<string | undefined> {
+    try {
+      const clean = normalizeVaultPath(path);
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const quarantinePath = `.obsidian-aliyun-sync/quarantine/${stamp}/${clean}.bad`;
+      await this.local.write(quarantinePath, data);
+      return quarantinePath;
+    } catch {
+      return undefined;
+    }
   }
 
   private async applyOperationWithRetry(operation: SyncOperation, result: SyncExecutionResult): Promise<void> {
@@ -156,32 +235,54 @@ export class SyncExecutor {
   private async applyOperation(operation: SyncOperation, result: SyncExecutionResult): Promise<void> {
     const settings = this.getSettings();
     switch (operation.kind) {
-      case "mkdir-local":
+      case "mkdir-local": {
         await this.local.mkdir(operation.path);
-        this.journal.markSynced(operation.path, operation.local, operation.remote, undefined, settings.deviceId);
+        const local = operation.local ?? { path: operation.path, type: "folder" as const, size: 0, mtime: Date.now() };
+        this.journal.markSynced(operation.path, local, operation.remote, undefined, settings.deviceId);
         break;
-      case "mkdir-remote":
-        await this.remote.mkdir(operation.path);
-        this.journal.markSynced(operation.path, operation.local, operation.remote, undefined, settings.deviceId);
+      }
+      case "mkdir-remote": {
+        const remote = await this.remote.mkdir(operation.path);
+        result.remoteChanges.push({ kind: "upsert", path: operation.path, entry: remote });
+        this.journal.markSynced(operation.path, operation.local, remote, undefined, settings.deviceId);
         break;
+      }
       case "adopt":
         this.journal.markSynced(operation.path, operation.local, operation.remote, operation.base?.baseText, settings.deviceId);
         break;
       case "upload": {
         if (operation.archiveRemoteBeforeWrite && operation.remote) {
           const remoteData = await this.remote.read(operation.path);
+          await this.verifyRemoteData(operation, remoteData);
           const archivePath = createConflictArchivePath(operation.path, `${settings.deviceName}-remote`);
           await this.remote.write(archivePath, remoteData, { mtime: operation.remote.mtime });
           result.conflicts++;
           result.messages.push(`已保存云端冲突副本: ${archivePath}`);
         }
         const data = await this.local.read(operation.path);
+        const actualLocalHash = hashBuffer(data);
+        this.log(
+          `upload local path=${JSON.stringify(operation.path)} actualSize=${data.byteLength} actualHash=${actualLocalHash} planSize=${operation.local?.size ?? "none"} planHash=${operation.local?.hash ?? "none"} planMtime=${operation.local?.mtime ?? "none"}`
+        );
         const remote = await this.remote.write(operation.path, data, { mtime: operation.local?.mtime ?? Date.now() });
-        this.journal.markSynced(operation.path, operation.local, remote, isMarkdownPath(operation.path) ? decodeText(data) : undefined, settings.deviceId);
+        result.remoteChanges.push({ kind: "upsert", path: operation.path, entry: remote });
+        this.log(
+          `upload remote path=${JSON.stringify(operation.path)} remoteSize=${remote.size} remoteHash=${remote.hash ?? "none"} remoteMtime=${remote.mtime} remoteId=${remote.remoteId ?? "none"}`
+        );
+        const localEntity = {
+          path: operation.path,
+          type: "file" as const,
+          size: data.byteLength,
+          mtime: operation.local?.mtime ?? Date.now(),
+          hash: actualLocalHash
+        };
+        this.journal.markSynced(operation.path, localEntity, remote, isMarkdownPath(operation.path) ? decodeText(data) : undefined, settings.deviceId);
         break;
       }
       case "download": {
         const data = await this.remote.read(operation.path);
+        await this.verifyRemoteData(operation, data);
+        await this.assertLocalUnchanged(operation);
         const local = await this.local.write(operation.path, data, operation.remote?.mtime);
         this.journal.markSynced(operation.path, local, operation.remote, isMarkdownPath(operation.path) ? decodeText(data) : undefined, settings.deviceId);
         break;
@@ -192,6 +293,7 @@ export class SyncExecutor {
         break;
       case "delete-remote":
         await this.remote.delete(operation.path);
+        result.remoteChanges.push({ kind: "delete", path: operation.path });
         this.journal.markDeleted(operation.path);
         break;
       case "merge-markdown": {
@@ -199,10 +301,14 @@ export class SyncExecutor {
           this.local.read(operation.path),
           this.remote.read(operation.path)
         ]);
+        this.verifyLocalData(operation, localData);
+        await this.verifyRemoteData(operation, remoteData);
         const merged = mergeMarkdown(operation.base?.baseText, decodeText(localData), decodeText(remoteData));
         const data = encodeText(merged.content);
+        await this.assertLocalUnchanged(operation);
         const local = await this.local.write(operation.path, data);
         const remote = await this.remote.write(operation.path, data, { mtime: local.mtime });
+        result.remoteChanges.push({ kind: "upsert", path: operation.path, entry: remote });
         this.journal.markSynced(operation.path, local, remote, merged.content, settings.deviceId);
         if (merged.conflicted) {
           result.conflicts++;
@@ -217,8 +323,11 @@ export class SyncExecutor {
         }
         const conflictPath = createConflictArchivePath(operation.path, settings.deviceName);
         const localData = await this.local.read(operation.path);
+        this.verifyLocalData(operation, localData);
         await this.remote.write(conflictPath, localData, { mtime: operation.local.mtime });
         const remoteData = await this.remote.read(operation.path);
+        await this.verifyRemoteData(operation, remoteData);
+        await this.assertLocalUnchanged(operation);
         const local = await this.local.write(operation.path, remoteData, operation.remote.mtime);
         this.journal.markSynced(operation.path, local, operation.remote, isMarkdownPath(operation.path) ? decodeText(remoteData) : undefined, settings.deviceId);
         result.conflicts++;
@@ -261,7 +370,7 @@ function isAfterTransferOperation(operation: SyncOperation): boolean {
 
 function isTransientError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /429|403|408|409|425|5\d\d|Too Many|timeout|network|限流|频率|上传分片失败|下载失败/i.test(message);
+  return /\b(?:429|403|408|409|425|5\d\d)\b|Too Many|timeout|network|限流|频率|上传分片失败|下载失败/i.test(message);
 }
 
 function delay(ms: number): Promise<void> {

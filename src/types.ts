@@ -1,10 +1,10 @@
 export type RemoteProviderKind = "aliyun-drive";
 export type InitialSyncConflictStrategy = "prefer-newer" | "prefer-local" | "prefer-remote" | "keep-both";
-export type SyncTrigger = "manual" | "startup" | "interval" | "save";
+export type SyncTrigger = "manual";
 
 export interface SyncRunOptions {
-  changedPaths?: string[];
-  preferLocalPaths?: string[];
+  preferLocalAll?: boolean;
+  rebuildManifest?: boolean;
 }
 
 export interface AuthState {
@@ -23,10 +23,7 @@ export interface AliyunSyncSettings {
   syncScopes: string[];
   ignorePatterns: string[];
   includeObsidianConfig: boolean;
-  autoSyncOnStartup: boolean;
-  startupSyncDelaySeconds: number;
-  autoSyncIntervalMinutes: number;
-  syncOnSaveDebounceSeconds: number;
+  localManifestDebounceSeconds: number;
   maxParallelTransfers: number;
   initialSyncConflictStrategy: InitialSyncConflictStrategy;
   enableDeleteSync: boolean;
@@ -109,6 +106,12 @@ export interface SyncProgress {
 
 export interface RemoteEntry extends SyncEntity {
   remoteId: string;
+}
+
+export interface RemoteChange {
+  kind: "upsert" | "delete";
+  path: string;
+  entry?: RemoteEntry;
 }
 
 export interface WriteMeta {
